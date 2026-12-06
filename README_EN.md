@@ -187,4 +187,4 @@ tests/golden/         L1 bit-exact baselines (hashes only)
 
 ## License
 
-[Apache-2.0](./LICENSE).
+[MIT](./LICENSE).
