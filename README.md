@@ -441,4 +441,4 @@ models/                  模型权重，gitignore，走 Release 分发
 
 ## 许可
 
-Apache-2.0 License，见 [`LICENSE`](./LICENSE)。
+MIT许可，见 [`LICENSE`](./LICENSE)。
