@@ -175,10 +175,17 @@ pub struct StreamingEncoder {
 }
 
 impl StreamingEncoder {
-    /// 每步推进的 encoder 帧数（= 模型 metadata 的 `decode_chunk_len`，1 帧 40ms）。
+    /// 每步推进的 encoder 帧数（= 模型 metadata 的 `decode_chunk_len`，1 帧 10ms）。
     /// 整段识别时，尾巴不足一个 chunk 会被 encoder 直接吞掉，调用方要据此补静音。
     pub fn chunk_frames(&self) -> usize {
         self.shift
+    }
+
+    /// 一个 chunk 对应的 16 kHz 采样点数（1 帧 10ms = 160 样本；1920 模型 = 61440 = 3.84s）。
+    /// 供调用方给整段识别补尾：这是实测够用的最小量，补到边界再加一个会过补、
+    /// 尾部多吐字。
+    pub fn chunk_samples(&self) -> usize {
+        self.shift * 160
     }
 
     pub fn new(session: Session) -> Result<Self> {

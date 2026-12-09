@@ -24,6 +24,9 @@ struct Args {
     dump_tokens: Option<PathBuf>,
     limit_seconds: Option<f64>,
     tail_pad: f64,
+    /// 关掉 decode 的自动补尾（补到 chunk 边界 + 1 个 chunk）。
+    /// 只在线性对拍 / 复现旧基线时用；正常情况下别关。
+    no_auto_pad: bool,
     ep: String,
     ctx: Option<PathBuf>,
     lam: f32,
@@ -78,8 +81,9 @@ xasr-cli — X-ASR（Zipformer-Transducer）端侧离线语音识别 / 字幕
   --quiet               不打印统计，只写结果文件
 
 调优 / 诊断:
-  --tail-pad <sec>      额外补尾静音。track 已按 decode_chunk_len 补到边界再加
-                        一个 chunk，正常不需要；decode 遇尾句被吞再加 2.1
+  --tail-pad <sec>      decode 默认补一个 decode_chunk_len 当右上下文，这里只加
+                        额外余量（取较大值）；正常不需要
+  --no-auto-pad         关掉 decode 的自动补尾（复现旧基线 / 排查用）
   --limit-seconds <s>   只处理前 N 秒
   --chunk-ms <ms>       stream 的喂片长度，默认 130
   --ctx <file> --lam <x> --topk <k>   上下文 n-gram 联合解码（默认关闭）
@@ -237,6 +241,7 @@ fn parse_args() -> Args {
     let mut dump_tokens = None;
     let mut limit_seconds = None;
     let mut tail_pad = 0.0f64;
+    let mut no_auto_pad = false;
     let mut ep = String::from("cpu");
     let mut ctx = None;
     let mut lam = 0.0f32;
@@ -270,6 +275,7 @@ fn parse_args() -> Args {
             "--dump-tokens" => dump_tokens = Some(PathBuf::from(val(&mut it))),
             "--limit-seconds" => limit_seconds = val(&mut it).parse().ok(),
             "--tail-pad" => tail_pad = val(&mut it).parse().unwrap_or(0.0),
+            "--no-auto-pad" => no_auto_pad = true,
             "--ep" => ep = val(&mut it),
             "--ctx" => ctx = Some(PathBuf::from(val(&mut it))),
             "--lam" => lam = val(&mut it).parse().unwrap_or(0.0),
@@ -310,6 +316,7 @@ fn parse_args() -> Args {
         dump_tokens,
         limit_seconds,
         tail_pad,
+        no_auto_pad,
         ep,
         ctx,
         lam,
@@ -716,8 +723,26 @@ fn main() -> Result<()> {
         }
     }
     let audio_sec = samples.len() as f64 / 16000.0;
-    if args.tail_pad > 0.0 {
-        samples.resize(samples.len() + (args.tail_pad * 16000.0) as usize, 0.0);
+
+    // decode 的补尾：`Encoder::encode` 的循环是 `pl + window <= frames`，凑不满一个
+    // window 的尾帧会被直接丢弃，短句的尾字整段消失。
+    //
+    // 默认补「一个 chunk」（1920 模型 = 3.84s）。2026-12-09 AISHELL 同集 100 条实测
+    // （1519 字参考）：
+    //   不补         CER 47.47%，全对 1/100   —— 3–5s 短句基本残废
+    //   固定 2.1s    CER 11.59%，全对 37/100  —— 旧默认，仍吞尾字
+    //   一个 chunk   CER  3.88%，全对 61/100  —— 与固定 4.0s（3.82%/62）等效
+    //   「到边界+一个chunk」（3.84–7.68s）CER 4.15%/59，且 4 例尾部多吐 1 字
+    // 即：补够一个 chunk 就够，再多会过补给模型回声（尾部幻听），所以不做边界对齐。
+    let auto_pad = if args.no_auto_pad {
+        0
+    } else {
+        encoder.chunk_samples()
+    };
+    let user_pad = (args.tail_pad.max(0.0) * 16000.0) as usize;
+    let pad = auto_pad.max(user_pad);
+    if pad > 0 {
+        samples.resize(samples.len() + pad, 0.0);
     }
 
     let t1 = Instant::now();

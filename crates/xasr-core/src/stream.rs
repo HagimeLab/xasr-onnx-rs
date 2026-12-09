@@ -348,7 +348,11 @@ impl StreamSession {
 
 /// 整轨尾部要补多少静音样本：先补到 `chunk` 边界，再多补一个 chunk 作右上下文。
 /// 只补到边界时，最后一个 chunk 的帧还等不到下一批输入，尾句会被吞。
-fn tail_pad_samples(len: usize, chunk: usize) -> usize {
+///
+/// `decode`（整段 `Encoder::encode`）**不用**这条规则：那里补「一个 chunk」即可，
+/// 再补到边界会过补、尾部多吐字（2026-12-09 AISHELL 100 条同集实测），
+/// 见 `crates/xasr-cli/src/main.rs` 的 decode 补尾注释。
+pub fn tail_pad_samples(len: usize, chunk: usize) -> usize {
     if chunk == 0 || len == 0 {
         return 0;
     }
