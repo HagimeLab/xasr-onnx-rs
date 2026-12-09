@@ -109,4 +109,14 @@ jobs:
           echo "ORT_DYLIB_PATH=${so_dir}/libonnxruntime.so" >> "$GITHUB_ENV"
 
       - name: Custom op integration
-        run: cargo test -p xasr-core --test custom_ops
+        shell: bash
+        run: |
+          set +e
+          cargo test -p xasr-core --test custom_ops 2>&1 | tee /tmp/custom_ops.log
+          code=${PIPESTATUS[0]}
+          if [ "$code" -ne 0 ]; then
+            # 完整日志要登录才能看，这里把尾部塞进 annotation，仓库页不登录也能定位
+            tail=$(tail -c 1200 /tmp/custom_ops.log | tr '\n' ' ')
+            echo "::error title=custom_ops 退出码 ${code}::${tail}"
+            exit "$code"
+          fi
