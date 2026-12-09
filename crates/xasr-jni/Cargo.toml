@@ -11,7 +11,11 @@ name = "xasr_jni"
 crate-type = ["cdylib"]
 
 [dependencies]
-xasr-core = { path = "../xasr-core" }
+# 生产包 models/xasr-3840ms-int8-combo 的 encoder 只用了 SwooshLFull（57 个节点），
+# 其余三个算子是实验留存（ROADMAP 12-04 已决 QGemm / EwChain 不进生产包），
+# 这里显式关掉，别让 JNI 的 release .so 白编两个已否决的核。
+# 需要换到 combo_ly 之类带布局算子的包时，再加 "layout"。
+xasr-core = { path = "../xasr-core", default-features = false, features = ["swoosh"] }
 ort.workspace = true
 jni = "0.21"
 anyhow.workspace = true
