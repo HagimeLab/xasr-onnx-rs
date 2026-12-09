@@ -5,7 +5,7 @@ members = ["crates/xasr-kernels", "crates/xasr-core", "crates/xasr-cli", "crates
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0"
+license = "MIT"
 repository = "https://github.com/HagimeLab/xasr-onnx-rs"
 description = "On-device offline ASR & subtitle inference framework for X-ASR (Zipformer-Transducer) using Rust and ONNX Runtime"
 
