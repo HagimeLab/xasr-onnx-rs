@@ -193,7 +193,15 @@ impl StreamingEncoder {
             let md = session.metadata().map_err(oe).context("encoder metadata")?;
             let w = md.custom("T").unwrap_or_else(|| "29".into());
             let s = md.custom("decode_chunk_len").unwrap_or_else(|| "16".into());
-            (w.parse::<usize>()?, s.parse::<usize>()?)
+            let w = w.parse::<usize>().map_err(|e| {
+                crate::error::model(format!("encoder 元数据 T 不是整数: {w:?}: {e}"))
+            })?;
+            let s = s.parse::<usize>().map_err(|e| {
+                crate::error::model(format!(
+                    "encoder 元数据 decode_chunk_len 不是整数: {s:?}: {e}"
+                ))
+            })?;
+            (w, s)
         };
 
         let mut slots = Vec::new();
