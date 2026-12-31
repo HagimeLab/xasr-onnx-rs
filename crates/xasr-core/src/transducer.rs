@@ -33,7 +33,11 @@ impl Tokens {
             let (piece, idx) = line
                 .rsplit_once(' ')
                 .ok_or_else(|| error::model(format!("tokens 行格式异常: {line:?}")))?;
-            pairs.push((idx.trim().parse()?, piece.to_string()));
+            let id = idx
+                .trim()
+                .parse::<usize>()
+                .map_err(|e| error::model(format!("tokens 行 id 不是整数: {line:?}: {e}")))?;
+            pairs.push((id, piece.to_string()));
         }
         pairs.sort_by_key(|(i, _)| *i);
         let mut pieces = Vec::with_capacity(pairs.len());
@@ -160,7 +164,13 @@ impl Transducer {
             let md = dec.metadata().map_err(oe).context("decoder metadata")?;
             let c = md.custom("context_size").unwrap_or_else(|| "2".into());
             let v = md.custom("vocab_size").unwrap_or_else(|| "5000".into());
-            (c.parse::<usize>()?, v.parse::<usize>()?)
+            let c = c.parse::<usize>().map_err(|e| {
+                error::model(format!("decoder 元数据 context_size 不是整数: {c:?}: {e}"))
+            })?;
+            let v = v.parse::<usize>().map_err(|e| {
+                error::model(format!("decoder 元数据 vocab_size 不是整数: {v:?}: {e}"))
+            })?;
+            (c, v)
         };
         let tokens = Tokens::load(tokens_path)?;
         let mut dec_dim = 512usize;
@@ -603,4 +613,23 @@ pub fn model_file(dir: &Path, stem: &str, exts: &[&str]) -> Result<std::path::Pa
         });
     }
     best.ok_or_else(|| error::model(format!("找不到 {stem}*.onnx in {}", dir.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::{XasrError, CODE_MODEL};
+
+    #[test]
+    fn tokens_load_bad_id_is_model_error() {
+        let path = std::env::temp_dir().join(format!("xasr_tokens_bad_{}.txt", std::process::id()));
+        std::fs::write(&path, "a 0\nb x\n").unwrap();
+        let res = Tokens::load(path.to_str().unwrap());
+        let _ = std::fs::remove_file(&path);
+        let err = match res {
+            Ok(_) => panic!("id 不是整数的 tokens.txt 应被拒绝"),
+            Err(e) => e,
+        };
+        assert_eq!(XasrError::code_of(&err), CODE_MODEL, "err={err:#}");
+    }
 }
