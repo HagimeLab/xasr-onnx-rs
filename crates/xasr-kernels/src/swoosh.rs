@@ -224,28 +224,55 @@ unsafe fn swoosh_l_full_avx2(
     let one = _mm256_set1_ps(1.0);
     let infv = _mm256_set1_ps(f32::INFINITY);
     let mut i = 0;
+    let mut cb = global_offset % c;
     if c % 8 == 0 {
+        // 非 8 对齐的初始通道偏移先标量推进到通道回绕（或数组末尾），
+        // 之后每段都落在通道内，内层向量循环无需逐次判断边界。
+        while i < n && cb % 8 != 0 {
+            let y = bias[cb] + quant[i] * sm;
+            let z = y - c0;
+            let mul = y * k4;
+            let l = (z.exp() + 1.0).ln();
+            let w = if l == f32::INFINITY { z } else { l };
+            out[i] = (w - mul) - c5;
+            cb += 1;
+            if cb >= c {
+                cb = 0;
+            }
+            i += 1;
+        }
         while i + 8 <= n {
-            let cb = (global_offset + i) % c;
-            let bv = _mm256_loadu_ps(bias.as_ptr().add(cb));
-            let qv = _mm256_loadu_ps(quant.as_ptr().add(i));
-            let y = _mm256_add_ps(bv, _mm256_mul_ps(qv, smv));
-            let z = _mm256_sub_ps(y, c0v);
-            let mul = _mm256_mul_ps(y, k4v);
-            let l = vlog8(_mm256_add_ps(vexp8(z), one));
-            let w = _mm256_blendv_ps(l, z, _mm256_cmp_ps::<_CMP_EQ_OQ>(l, infv));
-            let o = _mm256_sub_ps(_mm256_sub_ps(w, mul), c5v);
-            _mm256_storeu_ps(out.as_mut_ptr().add(i), o);
-            i += 8;
+            let seg = ((c - cb).min(n - i) / 8) * 8;
+            let end = i + seg;
+            while i < end {
+                let bv = _mm256_loadu_ps(bias.as_ptr().add(cb));
+                let qv = _mm256_loadu_ps(quant.as_ptr().add(i));
+                let y = _mm256_add_ps(bv, _mm256_mul_ps(qv, smv));
+                let z = _mm256_sub_ps(y, c0v);
+                let mul = _mm256_mul_ps(y, k4v);
+                let l = vlog8(_mm256_add_ps(vexp8(z), one));
+                let w = _mm256_blendv_ps(l, z, _mm256_cmp_ps::<_CMP_EQ_OQ>(l, infv));
+                let o = _mm256_sub_ps(_mm256_sub_ps(w, mul), c5v);
+                _mm256_storeu_ps(out.as_mut_ptr().add(i), o);
+                cb += 8;
+                i += 8;
+            }
+            if cb >= c {
+                cb = 0;
+            }
         }
     }
     while i < n {
-        let y = bias[(global_offset + i) % c] + quant[i] * sm;
+        let y = bias[cb] + quant[i] * sm;
         let z = y - c0;
         let mul = y * k4;
         let l = (z.exp() + 1.0).ln();
         let w = if l == f32::INFINITY { z } else { l };
         out[i] = (w - mul) - c5;
+        cb += 1;
+        if cb >= c {
+            cb = 0;
+        }
         i += 1;
     }
 }
@@ -749,34 +776,64 @@ pub fn swoosh_pre_ffn(
         let c0v = unsafe { vdupq_n_f32(c0) };
         let k4v = unsafe { vdupq_n_f32(k4) };
         let mut i = 0;
+        let mut cb = global_offset % c;
         if c % 4 == 0 {
-            while i + 4 <= n {
-                unsafe {
-                    let cb = (global_offset + i) % c;
-                    let bv = vld1q_f32(bias.as_ptr().add(cb));
-                    let qv = vld1q_f32(quant.as_ptr().add(i));
-                    let mm = vmulq_f32(qv, smv);
-                    let y = vaddq_f32(bv, mm);
-                    vst1q_f32(z.as_mut_ptr().add(i), vsubq_f32(y, c0v));
-                    vst1q_f32(mul.as_mut_ptr().add(i), vmulq_f32(y, k4v));
+            while i < n && cb % 4 != 0 {
+                let mm = quant[i] * sm;
+                let y = bias[cb] + mm;
+                z[i] = y - c0;
+                mul[i] = y * k4;
+                cb += 1;
+                if cb >= c {
+                    cb = 0;
                 }
-                i += 4;
+                i += 1;
+            }
+            while i + 4 <= n {
+                let seg = ((c - cb).min(n - i) / 4) * 4;
+                let end = i + seg;
+                while i < end {
+                    unsafe {
+                        let bv = vld1q_f32(bias.as_ptr().add(cb));
+                        let qv = vld1q_f32(quant.as_ptr().add(i));
+                        let mm = vmulq_f32(qv, smv);
+                        let y = vaddq_f32(bv, mm);
+                        vst1q_f32(z.as_mut_ptr().add(i), vsubq_f32(y, c0v));
+                        vst1q_f32(mul.as_mut_ptr().add(i), vmulq_f32(y, k4v));
+                    }
+                    cb += 4;
+                    i += 4;
+                }
+                if cb >= c {
+                    cb = 0;
+                }
             }
         }
         while i < n {
             let mm = quant[i] * sm;
-            let y = bias[(global_offset + i) % c] + mm;
+            let y = bias[cb] + mm;
             z[i] = y - c0;
             mul[i] = y * k4;
+            cb += 1;
+            if cb >= c {
+                cb = 0;
+            }
             i += 1;
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
-    for i in 0..n {
-        let mm = quant[i] * sm;
-        let y = bias[(global_offset + i) % c] + mm;
-        z[i] = y - c0;
-        mul[i] = y * k4;
+    {
+        let mut cb = global_offset % c;
+        for i in 0..n {
+            let mm = quant[i] * sm;
+            let y = bias[cb] + mm;
+            z[i] = y - c0;
+            mul[i] = y * k4;
+            cb += 1;
+            if cb >= c {
+                cb = 0;
+            }
+        }
     }
 }
 
@@ -838,30 +895,62 @@ pub fn swoosh_l_full(
         let one = unsafe { vdupq_n_f32(1.0) };
         let infv = unsafe { vdupq_n_f32(f32::INFINITY) };
         let mut i = 0;
+        let mut cb = global_offset % c;
         if c % 4 == 0 {
-            while i + 4 <= n {
-                unsafe {
-                    let cb = (global_offset + i) % c;
-                    let bv = vld1q_f32(bias.as_ptr().add(cb));
-                    let qv = vld1q_f32(quant.as_ptr().add(i));
-                    let y = vaddq_f32(bv, vmulq_f32(qv, smv));
-                    let z = vsubq_f32(y, c0v);
-                    let mul = vmulq_f32(y, k4v);
-                    let l = vlogq(vaddq_f32(vexpq(z), one));
-                    let w = vbslq_f32(vceqq_f32(l, infv), z, l);
-                    let o = vsubq_f32(vsubq_f32(w, mul), c5v);
-                    vst1q_f32(out.as_mut_ptr().add(i), o);
+            while i < n && cb % 4 != 0 {
+                let y = bias[cb] + quant[i] * sm;
+                let z = y - c0;
+                let mul = y * k4;
+                let l = (z.exp() + 1.0).ln();
+                let w = if l == f32::INFINITY { z } else { l };
+                out[i] = (w - mul) - c5;
+                cb += 1;
+                if cb >= c {
+                    cb = 0;
                 }
-                i += 4;
+                i += 1;
+            }
+            while i + 4 <= n {
+                let seg = ((c - cb).min(n - i) / 4) * 4;
+                let mut nvec = seg / 4;
+                let mut bp = unsafe { bias.as_ptr().add(cb) };
+                let mut qp = unsafe { quant.as_ptr().add(i) };
+                let mut op = unsafe { out.as_mut_ptr().add(i) };
+                while nvec > 0 {
+                    unsafe {
+                        let bv = vld1q_f32(bp);
+                        let qv = vld1q_f32(qp);
+                        let y = vaddq_f32(bv, vmulq_f32(qv, smv));
+                        let z = vsubq_f32(y, c0v);
+                        let mul = vmulq_f32(y, k4v);
+                        let l = vlogq(vaddq_f32(vexpq(z), one));
+                        let w = vbslq_f32(vceqq_f32(l, infv), z, l);
+                        let o = vsubq_f32(vsubq_f32(w, mul), c5v);
+                        vst1q_f32(op, o);
+                        bp = bp.add(4);
+                        qp = qp.add(4);
+                        op = op.add(4);
+                    }
+                    nvec -= 1;
+                }
+                i += seg;
+                cb += seg;
+                if cb >= c {
+                    cb = 0;
+                }
             }
         }
         while i < n {
-            let y = bias[(global_offset + i) % c] + quant[i] * sm;
+            let y = bias[cb] + quant[i] * sm;
             let z = y - c0;
             let mul = y * k4;
             let l = (z.exp() + 1.0).ln();
             let w = if l == f32::INFINITY { z } else { l };
             out[i] = (w - mul) - c5;
+            cb += 1;
+            if cb >= c {
+                cb = 0;
+            }
             i += 1;
         }
     }
@@ -875,13 +964,20 @@ pub fn swoosh_l_full(
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
-    for i in 0..n {
-        let y = bias[(global_offset + i) % c] + quant[i] * sm;
-        let z = y - c0;
-        let mul = y * k4;
-        let l = (z.exp() + 1.0).ln();
-        let w = if l == f32::INFINITY { z } else { l };
-        out[i] = (w - mul) - c5;
+    {
+        let mut cb = global_offset % c;
+        for i in 0..n {
+            let y = bias[cb] + quant[i] * sm;
+            let z = y - c0;
+            let mul = y * k4;
+            let l = (z.exp() + 1.0).ln();
+            let w = if l == f32::INFINITY { z } else { l };
+            out[i] = (w - mul) - c5;
+            cb += 1;
+            if cb >= c {
+                cb = 0;
+            }
+        }
     }
 }
 
@@ -1265,6 +1361,66 @@ mod tests {
         let want = std::f32::consts::LN_2 + 0.233261687;
         let got = swoosh_r_scalar(1.0, &p);
         assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+    }
+
+    /// 全局偏移跨多个 bias 周期时仍与直接 `% c` 的结果逐位一致。
+    #[test]
+    fn pre_ffn_handles_bias_wrap_and_offset() {
+        for c in [3usize, 12, 16] {
+            let n = 103usize;
+            let quant: Vec<f32> = (0..n)
+                .map(|i| ((i * 17) as f32 * 0.031).sin() * 2.3)
+                .collect();
+            let bias: Vec<f32> = (0..c).map(|i| (i as f32 * 0.19) - 1.1).collect();
+            let global_offset = 12_345usize;
+            let mut z = vec![0f32; n];
+            let mut mul = vec![0f32; n];
+            swoosh_pre_ffn(
+                &quant,
+                &bias,
+                &mut z,
+                &mut mul,
+                0.37,
+                4.0,
+                0.08,
+                global_offset,
+            );
+            for i in 0..n {
+                let y = bias[(global_offset + i) % c] + quant[i] * 0.37;
+                assert_eq!(z[i], y - 4.0, "c={c} i={i}");
+                assert_eq!(mul[i], y * 0.08, "c={c} i={i}");
+            }
+        }
+    }
+
+    /// SwooshLFull 的 bias 回绕与原 `% c` 索引一致（x86 AVX2 与 aarch64 NEON 共用同一验收）。
+    #[test]
+    fn l_full_handles_bias_wrap_and_offset() {
+        for c in [3usize, 12, 16] {
+            let n = 103usize;
+            let quant: Vec<f32> = (0..n)
+                .map(|i| ((i * 13) as f32 * 0.027).cos() * 2.1)
+                .collect();
+            let bias: Vec<f32> = (0..c).map(|i| (i as f32 * 0.13) - 0.7).collect();
+            let global_offset = 12_345usize;
+            let (sm, c0, k4, c5) = (0.37f32, 4.0f32, 0.08f32, 0.035f32);
+            let mut got = vec![0f32; n];
+            swoosh_l_full(&quant, &bias, &mut got, sm, c0, k4, c5, global_offset);
+            for i in 0..n {
+                let y = bias[(global_offset + i) % c] + quant[i] * sm;
+                let z = y - c0;
+                let mul = y * k4;
+                let l = (z.exp() + 1.0).ln();
+                let w = if l == f32::INFINITY { z } else { l };
+                let want = (w - mul) - c5;
+                let rel = (got[i] - want).abs() / want.abs().max(1e-3);
+                assert!(
+                    rel < 1e-5,
+                    "c={c} i={i}: got={} want={want} rel={rel}",
+                    got[i]
+                );
+            }
+        }
     }
 
     /// x86 AVX2 路径的 exp/log 必须与标量 libm 参考同量级（<1e-5 相对误差）。

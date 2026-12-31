@@ -112,14 +112,14 @@ sha256 0f7c9c45e5aeb2081718ca650b0cd1f6feae7144c349a829ecdebdb1d73edc33
 
 `android/XasrNative.java` 是这份 `.so` 的完整绑定，直接拷进工程。
 
-**包名不写死在源码里**：10 个原生符号由 `crates/xasr-jni/build.rs` 按构建时的
+**包名不写死在源码里**：14 个原生符号由 `crates/xasr-jni/build.rs` 按构建时的
 `XASR_JNI_PACKAGE` / `XASR_JNI_CLASS` 生成（默认 `com.fan.shuatiku.XasrNative`）。
 
 ```powershell
 $env:XASR_JNI_PACKAGE = "com.your.app"
 $env:XASR_JNI_CLASS   = "XasrNative"
 pwsh scripts/build_android.ps1 -Out app/src/main/jniLibs/arm64-v8a
-# 产物里就是 Java_com_your_app_XasrNative_create 等 10 个符号
+# 产物里就是 Java_com_your_app_XasrNative_create 等 14 个符号
 ```
 
 接别人的工程时只改这两个变量 + Java 文件的 `package`/类名，不需要动 Rust 源码。
@@ -146,17 +146,32 @@ if (h == 0) throw new IllegalStateException("create failed");   // 失败原因�
 `create()` 会读模型、建三个 ORT 会话，**耗时 3.2 s 左右**（155 MB encoder）。
 生产上必须复用句柄：长视频按 10 分钟切段，同一 handle 连跑，`buildTrack` 每次开头会 `reset()`。
 
-大核亲和默认开；要关（省电/避免和别的重负载抢核）必须在 `create()` **之前**调：
+大核亲和默认关；要开必须在 `create()` **之前**调：
 
 ```java
-XasrNative.setPinAffinity(false);   // 返回上一状态
+XasrNative.setPinAffinity(true);    // 返回上一状态
 ```
+
+整段 PCM 零拷贝（推荐长音频用，避免 Java `float[]` 再拷进 Rust 堆）：
+
+```java
+ByteBuffer bb = ByteBuffer.allocateDirect(pcm.length * 4).order(ByteOrder.nativeOrder());
+bb.asFloatBuffer().put(pcm);
+String json = XasrNative.buildTrackBuffer(h, bb, 18);
+// 流式：String text = XasrNative.feedBuffer(h, bb);
+// 需要传子区间时先 bb.position(off * 4); bb.limit(end * 4); 再传 bb.slice()。
+```
+
+JNI 只读取 direct buffer 的地址与容量，忽略 Java 侧 position/limit；buffer 必须按
+`ByteOrder.nativeOrder()` 存 float32，调用期间保持存活且不修改。旧的 `float[]` 接口仍保留。
+`buildTrackBuffer` / `buildTrackCbBuffer` / `feedBuffer` 的输出与 `float[]` 版本一致；
+格式错误（非 direct、容量不是 4 的倍数、未对齐）返回空结果且 `lastErrorCode() == 2`。
 
 ### 4.2.1 句柄的线程模型（务必遵守）
 
 `handle` 在 Rust 侧是 `Box::into_raw` 的裸指针，每个方法都直接 `&mut *handle`，**没有锁**：
 
-- 同一 handle 的任意两个调用**不能并发**（feed / finish / buildTrack / buildTrackCb / cut / reset / destroy），必须串行。
+- 同一 handle 的任意两个调用**不能并发**（feed / feedBuffer / finish / buildTrack / buildTrackBuffer / buildTrackCb / buildTrackCbBuffer / cut / reset / destroy），必须串行。
 - 典型形态：一条识别线程串行跑 `buildTrackCb`，UI 线程只读进度；**不要**识别中从别的线程 `destroy`，会 use-after-free。
 - 取消走 `ProgressCb` 返回 `false`（原生侧 `TrackCanceled` 安全收尾、返回 `"[]"`，handle 可继续用），不要用 destroy 当取消。
 - `destroy` 必须在该 handle 的所有调用返回之后、且只调一次；销毁后再用该 handle 是未定义行为。

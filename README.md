@@ -204,7 +204,7 @@ xasr-cli <decode|stream|track> --models <dir> --wav <16k.wav> [选项]
 | `--threads <N\|auto>` | ORT 线程数；`auto` = 在线核/2，夹在 3..6 |
 | `--txt <out>` | 文本；`track` 输出 JSON 分句 |
 | `--srt <out>` | `decode` 输出 SRT |
-| `--tail-pad <sec>` | 额外补尾静音。`track` 已补到 chunk 边界再加一个 chunk，一般不用；`decode` 若尾句被吞可加 2.1 |
+| `--tail-pad <sec>` | 额外补尾静音。`track` 已补到 chunk 边界再加一个 chunk；`decode` 已默认补一个 chunk，一般不用，`--no-auto-pad` 可关闭自动补尾 |
 | `--ep <kind>` | `cpu`（默认）\| `xnnpack` \| `nnapi` \| `nnapi-nocpu` |
 | `--join-threads <N>` | joiner 会话线程数。离线 `decode` 用 4 更快；`track` 保持 1 |
 | `--quiet` | 不打印统计，只写结果文件 |
@@ -245,10 +245,16 @@ XasrNative.ensureLoaded(ctx);
 long h = XasrNative.create(modelDir, ortSoPath, 0 /*线程自适应*/, 8 /*joiner 批*/, true /*spin*/);
 String json = XasrNative.buildTrackCb(h, pcm16kMono, 18, (done, total) -> !canceled);
 // → [{"s":0.3,"e":5.1,"t":"..."}, ...]
+
+// 长音频零拷贝：用 direct ByteBuffer 替代 float[]（JNI 直接读原生内存）
+ByteBuffer bb = ByteBuffer.allocateDirect(pcm.length * 4).order(ByteOrder.nativeOrder());
+bb.asFloatBuffer().put(pcm);
+String json2 = XasrNative.buildTrackBuffer(h, bb, 18); // feedBuffer / buildTrackCbBuffer 同理
 ```
 
 要点：`create()` 要读 155 MB encoder，耗时约 3.2 s，**长音频按 10 分钟切段复用同一个 handle**，
-`buildTrackCb` 每次开头自动 `reset()`；`threads=0` 表示自适应；只支持 arm64-v8a；
+`buildTrackCb` 每次开头自动 `reset()`；`threads=0` 表示自适应；只支持 arm64-v8a；大核亲和默认关
+（需要时在 `create()` 前调 `setPinAffinity(true)`）；
 实时字幕不可行（160 ms 流式 RTF 约 2.0），产品形态是整段出字幕。
 
 ---
@@ -401,7 +407,7 @@ ABI 没打进 APK（只允许 `abiFilters "arm64-v8a"`），或包名与 JNI 符
 crates/xasr-core/        推理链路：fbank / encoder / transducer / stream / srt / wav / device
 crates/xasr-kernels/     com.xasr 融合算子（可选，发布模型不需要）
 crates/xasr-cli/         桌面 CLI 与诊断 examples
-crates/xasr-jni/         Android JNI（导出 create/feed/finish/buildTrackCb/cut/reset/destroy）
+crates/xasr-jni/         Android JNI（导出 create/feed/feedBuffer/finish/buildTrack/buildTrackBuffer/buildTrackCb/buildTrackCbBuffer/cut/reset/destroy 等）
 android/                 Java 桥 XasrNative.java，可直接拷进 App 工程
 scripts/                 fetch_model / setup-env / dev-env / build_android / parity / ci / models_manifest
 docs/                    MODELS / DEPLOY_ANDROID / ACCEPTANCE / INVARIANTS / ROADMAP / RELEASES

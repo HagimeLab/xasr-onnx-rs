@@ -106,6 +106,14 @@ const EXPORTS: &[Export] = &[
         ret: "sys::jstring",
     },
     Export {
+        name: "feedBuffer",
+        params: &[
+            ("handle", "sys::jlong"),
+            ("pcm_buf", "objects::JByteBuffer<'local>"),
+        ],
+        ret: "sys::jstring",
+    },
+    Export {
         name: "setPinAffinity",
         params: &[("on", "sys::jboolean")],
         ret: "sys::jboolean",
@@ -126,10 +134,29 @@ const EXPORTS: &[Export] = &[
         ret: "sys::jstring",
     },
     Export {
+        name: "buildTrackCbBuffer",
+        params: &[
+            ("handle", "sys::jlong"),
+            ("pcm_buf", "objects::JByteBuffer<'local>"),
+            ("max_chars", "sys::jint"),
+            ("cb", "objects::JObject<'local>"),
+        ],
+        ret: "sys::jstring",
+    },
+    Export {
         name: "buildTrack",
         params: &[
             ("handle", "sys::jlong"),
             ("pcm", "objects::JFloatArray<'local>"),
+            ("max_chars", "sys::jint"),
+        ],
+        ret: "sys::jstring",
+    },
+    Export {
+        name: "buildTrackBuffer",
+        params: &[
+            ("handle", "sys::jlong"),
+            ("pcm_buf", "objects::JByteBuffer<'local>"),
             ("max_chars", "sys::jint"),
         ],
         ret: "sys::jstring",

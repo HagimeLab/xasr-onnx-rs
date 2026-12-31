@@ -8,10 +8,10 @@
 1. **`pl` 自己维护**，每步 `+= decode_chunk_len`（当前包 384；早期 160ms 模型是 16、1920ms 是 192）。
    不要用模型返回的 `new_processed_lens` 递推——它只 +8，会让时间轴错位一半。
 2. **帧率**：每个 encoder 步输出 4 帧、40 ms/帧，时间戳 = 帧号 × 0.04 s。
-3. **尾部**：不足 29 帧（<0.29 s）的音频直接丢；在意句尾就补静音帧。
-   `track` 与 JNI 的 `buildTrackCb` 补到 chunk 边界后**再加一个 chunk**（右上下文，
-   2026-12-03 修正：只补到边界时 60.92 s 音频仍丢最后 3.3 s），
-   CLI 的 `decode` 才需要手动 `--tail-pad`。
+3. **尾部**：凑不满一个 encoder window（当前模型 `T=397` 帧，约 3.97 s）的尾帧会被丢弃；
+   在意句尾就补静音帧。`track` 与 JNI 的 `buildTrackCb` 补到 chunk 边界后**再加一个 chunk**
+   （右上下文，2026-12-03 修正：只补到边界时 60.92 s 音频仍丢最后 3.3 s），
+   CLI 的 `decode` 默认自动补一个 `decode_chunk_len`（`--tail-pad` 只额外加余量）。
 
 ## 二、状态与批次
 
