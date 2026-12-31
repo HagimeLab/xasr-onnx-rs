@@ -27,7 +27,7 @@
 //!   joiner 都在调用线程上跑（这三个会话 intra_threads=1，不另开线程），
 //!   落在 A55 时 joiner/fbank 慢一半。
 //!
-//! CLI 默认 `--pin off`（不改既有回归口径）；JNI 默认开启，可用 `setPinAffinity(false)` 关闭做 A/B。
+//! CLI 默认 `--pin off`（不改既有回归口径）；JNI 默认关，可由 Java 调 `setPinAffinity(true)` 开启做 A/B。
 
 use std::io;
 

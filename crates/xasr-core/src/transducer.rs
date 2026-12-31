@@ -12,6 +12,8 @@ pub struct Tokens {
     pieces: Vec<String>,
     special: Vec<usize>,
     latin: Vec<i32>,
+    /// 每个 token 渲染成文本后的非空白字符数（`▁` 视为空白）。
+    char_counts: Vec<usize>,
 }
 
 fn is_latin_piece(p: &str) -> bool {
@@ -64,10 +66,19 @@ impl Tokens {
             .filter(|(_, p)| is_latin_piece(p))
             .map(|(i, _)| i as i32)
             .collect();
+        let char_counts = pieces
+            .iter()
+            .map(|p| {
+                p.chars()
+                    .filter(|&c| c != '\u{2581}' && !c.is_whitespace())
+                    .count()
+            })
+            .collect();
         Ok(Self {
             pieces,
             special,
             latin,
+            char_counts,
         })
     }
 
@@ -91,18 +102,48 @@ impl Tokens {
         self.pieces.get(id as usize).map(|s| s.as_str())
     }
 
+    /// 单个 token 曲目的非空白字符数（与 `ids_to_text` 后的计数一致）。
+    pub fn char_count(&self, id: i32) -> usize {
+        self.char_counts.get(id as usize).copied().unwrap_or(0)
+    }
+
     pub fn ids_to_text(&self, ids: &[i32]) -> String {
-        let mut s = String::new();
-        for &id in ids {
+        self.ids_to_text_iter(ids.iter().copied())
+    }
+
+    /// 不先收集 `Vec<i32>`，直接从迭代器拼文本。
+    /// `strip_cjk_spaces` 的多轮结果与单轮等价：只有空格被删除，而删除后两侧
+    /// 已经是 CJK，不会让其它空格新获得 CJK 邻居；这里一次扫描完成，避免每轮
+    /// `Vec<char>` + `String` 分配。
+    pub(crate) fn ids_to_text_iter<I: Iterator<Item = i32>>(&self, ids: I) -> String {
+        let mut raw = String::new();
+        for id in ids {
             if let Some(p) = self.piece(id) {
-                s.push_str(p);
+                for c in p.chars() {
+                    raw.push(if c == '\u{2581}' { ' ' } else { c });
+                }
             }
         }
-        s = s.replace('\u{2581}', " ");
-        for _ in 0..3 {
-            s = strip_cjk_spaces(&s);
+        let mut out = String::with_capacity(raw.len());
+        let mut chars = raw.chars().peekable();
+        let mut prev: Option<char> = None;
+        while let Some(c) = chars.next() {
+            if c == ' ' {
+                let next = chars.peek().copied();
+                if matches!((prev, next), (Some(p), Some(n)) if is_cjk_char(p) && is_cjk_char(n)) {
+                    prev = Some(c);
+                    continue;
+                }
+            }
+            out.push(c);
+            prev = Some(c);
         }
-        s.trim().to_string()
+        let trimmed = out.trim();
+        if trimmed.len() == out.len() {
+            out
+        } else {
+            trimmed.to_string()
+        }
     }
 }
 
@@ -113,6 +154,7 @@ fn is_cjk_char(c: char) -> bool {
         || (0xF900..=0xFAFF).contains(&o)
 }
 
+#[cfg(test)]
 fn strip_cjk_spaces(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
@@ -135,6 +177,13 @@ fn strip_cjk_spaces(s: &str) -> String {
 pub struct DecodedToken {
     pub id: i32,
     pub frame: usize,
+}
+
+impl Tokens {
+    /// 与 `ids_to_text` 等价，但直接消费 token 切片，省去中间 `Vec<i32>`。
+    pub fn decoded_to_text(&self, tokens: &[DecodedToken]) -> String {
+        self.ids_to_text_iter(tokens.iter().map(|t| t.id))
+    }
 }
 
 pub struct Transducer {
@@ -619,6 +668,65 @@ pub fn model_file(dir: &Path, stem: &str, exts: &[&str]) -> Result<std::path::Pa
 mod tests {
     use super::*;
     use crate::error::{XasrError, CODE_MODEL};
+
+    #[test]
+    fn ids_to_text_fast_path_matches_legacy_multi_pass() {
+        let pieces: Vec<String> = vec![
+            "▁".into(),
+            "中".into(),
+            "文".into(),
+            "a".into(),
+            "▁a".into(),
+            " ".into(),
+            "。".into(),
+            "▁▁".into(),
+            "x".into(),
+        ];
+        let char_counts = pieces
+            .iter()
+            .map(|p| {
+                p.chars()
+                    .filter(|&c| c != '\u{2581}' && !c.is_whitespace())
+                    .count()
+            })
+            .collect();
+        let tokens = Tokens {
+            pieces,
+            special: Vec::new(),
+            latin: Vec::new(),
+            char_counts,
+        };
+        let mut checked = 0;
+        // 穷举长度 ≤ 3 的组合，覆盖 ▁/CJK/ASCII/多空格/标点边界。
+        for len in 0..=3 {
+            let combos = (tokens.len()).pow(len as u32);
+            for mut n in 0..combos {
+                let mut ids = Vec::with_capacity(len);
+                for _ in 0..len {
+                    ids.push((n % tokens.len()) as i32);
+                    n /= tokens.len();
+                }
+                let mut legacy = String::new();
+                for &id in &ids {
+                    if let Some(p) = tokens.piece(id) {
+                        legacy.push_str(p);
+                    }
+                }
+                legacy = legacy.replace('\u{2581}', " ");
+                for _ in 0..3 {
+                    legacy = strip_cjk_spaces(&legacy);
+                }
+                let legacy = legacy.trim().to_string();
+                let fast = tokens.ids_to_text(&ids);
+                assert_eq!(fast, legacy, "ids={ids:?}");
+                let counted: usize = ids.iter().map(|&id| tokens.char_count(id)).sum();
+                let actual = fast.chars().filter(|c| !c.is_whitespace()).count();
+                assert_eq!(counted, actual, "char_count mismatch ids={ids:?}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 500);
+    }
 
     #[test]
     fn tokens_load_bad_id_is_model_error() {

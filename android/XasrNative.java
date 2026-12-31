@@ -1,6 +1,7 @@
 package com.fan.shuatiku;
 
 import android.content.Context;
+import java.nio.ByteBuffer;
 
 /**
  * X-ASR 端侧推理框架（Rust）的 JNI 桥，对应 crates/xasr-jni。
@@ -13,9 +14,10 @@ import android.content.Context;
  * <ul>
  *   <li>{@code long handle} 是 Rust {@code Box::into_raw} 出来的裸指针，每个原生方法都直接
  *       {@code &mut *handle} 取独占引用，<b>没有任何锁保护</b>。</li>
- *   <li>因此<b>同一个 handle 不是线程安全的</b>：{@link #feed}、{@link #finish}、
- *       {@link #buildTrack}、{@link #buildTrackCb}、{@link #cut}、{@link #reset}、
- *       {@link #destroy} 之间必须串行——同一时刻只允许一个线程调用其中一个。</li>
+ *   <li>因此<b>同一个 handle 不是线程安全的</b>：{@link #feed}、{@link #feedBuffer}、
+ *       {@link #finish}、{@link #buildTrack}、{@link #buildTrackBuffer}、
+ *       {@link #buildTrackCb}、{@link #buildTrackCbBuffer}、{@link #cut}、
+ *       {@link #reset}、{@link #destroy} 之间必须串行——同一时刻只允许一个线程调用其中一个。</li>
  *   <li>典型用法是一条识别线程串行跑 {@code feed}/{@code buildTrackCb}，UI 线程只读回调进度；
  *       <b>不要</b>在识别进行中从别的线程调 {@link #destroy}（原生侧仍在用该指针，会 use-after-free）。</li>
  *   <li>取消请走 {@link ProgressCb#onProgress} 返回 {@code false}（原生侧抛
@@ -107,11 +109,23 @@ public final class XasrNative {
     /** 流式喂 PCM（16kHz 单声道 float[-1,1]），返回当前整句文本。同一 handle 需串行调用。 */
     public static native String feed(long handle, float[] pcm);
 
+    /**
+     * {@link #feed} 的 direct-buffer 零拷贝版，避免把 PCM 拷进 Java 堆/原生堆。
+     *
+     * <p>{@code pcm} 必须是 direct {@link ByteBuffer}（或它的 slice/duplicate），按 native order
+     * 存放 float32 PCM，字节容量为 4 的倍数。JNI 只读 direct buffer 的地址与容量，忽略 Java
+     * position/limit；传子区间请先 {@code slice()}。调用期间 buffer 必须保持可达且不被修改。
+     */
+    public static native String feedBuffer(long handle, ByteBuffer pcm);
+
     /** 收尾，吐出最后一句。同一 handle 需串行调用。 */
     public static native String finish(long handle);
 
     /** 整段生成字幕轨，返回 JSON: [{"s":秒,"e":秒,"t":文本}, ...] */
     public static native String buildTrack(long handle, float[] pcm, int maxChars);
+
+    /** {@link #buildTrack} 的 direct-buffer 零拷贝版，调用约束见 {@link #feedBuffer}。 */
+    public static native String buildTrackBuffer(long handle, ByteBuffer pcm, int maxChars);
 
     /** 进度回调：每推进约 2 秒音频调一次；返回 false 立即中止识别（取消用）。 */
     public interface ProgressCb {
@@ -134,10 +148,13 @@ public final class XasrNative {
      */
     public static native String buildTrackCb(long handle, float[] pcm, int maxChars, ProgressCb cb);
 
+    /** {@link #buildTrackCb} 的 direct-buffer 零拷贝版，调用约束见 {@link #feedBuffer}。 */
+    public static native String buildTrackCbBuffer(long handle, ByteBuffer pcm, int maxChars, ProgressCb cb);
+
     /** 字幕换行：推进当前句起点，保留 encoder/decoder 状态。 */
     public static native void cut(long handle);
 
-    /** 开关大核亲和（在 create 之前调用才生效）。返回上一状态。 */
+    /** 开关大核亲和（默认关；在 create 之前调用才生效）。返回上一状态。 */
     public static native boolean setPinAffinity(boolean on);
 
     public static native void reset(long handle);
@@ -182,6 +199,10 @@ public final class XasrNative {
             return XasrNative.feed(open(), pcm);
         }
 
+        public String feed(ByteBuffer pcm) {
+            return XasrNative.feedBuffer(open(), pcm);
+        }
+
         public String finish() {
             return XasrNative.finish(open());
         }
@@ -190,8 +211,16 @@ public final class XasrNative {
             return XasrNative.buildTrack(open(), pcm, maxChars);
         }
 
+        public String buildTrack(ByteBuffer pcm, int maxChars) {
+            return XasrNative.buildTrackBuffer(open(), pcm, maxChars);
+        }
+
         public String buildTrackCb(float[] pcm, int maxChars, ProgressCb cb) {
             return XasrNative.buildTrackCb(open(), pcm, maxChars, cb);
+        }
+
+        public String buildTrackCb(ByteBuffer pcm, int maxChars, ProgressCb cb) {
+            return XasrNative.buildTrackCbBuffer(open(), pcm, maxChars, cb);
         }
 
         public void cut() {

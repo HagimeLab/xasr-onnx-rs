@@ -2,15 +2,16 @@
 //! 每次返回「当前整句的累积文本」。
 //!
 //! 与整段 `encode()` 的一致性靠两点保证：
-//! 1. 样本全量累积（不收缩窗口），fbank 只在「窗口完整」的帧上计算 —— 内部帧与整段逐位一致
+//! 1. 只保留当前 fbank/encoder 重叠窗口所需的样本与特征，滚动回收 -- 已算出的帧与整段逐位一致
 //! 2. encoder 状态（115 张量 + pl）与解码状态（hyp + dec）跨块保留，每帧只编码一次
 //!
-//! 内存代价：16k 单声道 1 小时 ≈ 230MB，实际按需截断（见 `trim()`）。
+//! 内存只与窗口大小相关，不随音频总时长线性增长；但 `build_track_cb` 仍要求调用方
+//! 一次性持有整段 PCM（约 0.064 MB/s），JNI 侧已提供 direct-buffer 零拷贝入口。
 
 use anyhow::Result;
 
 use crate::encoder::StreamingEncoder;
-use crate::fbank::{FbankConfig, KaldiFbank};
+use crate::fbank::{FbankConfig, FbankScratch, KaldiFbank};
 use crate::transducer::{DecodedToken, GreedyState, Transducer};
 
 /// 批量识别被调用方主动取消（进度回调返回 false）。
@@ -30,6 +31,7 @@ const ENDPOINT_BLANK_FRAMES: usize = 40;
 
 pub struct StreamSession {
     fbank: KaldiFbank,
+    fb_scratch: FbankScratch,
     encoder: StreamingEncoder,
     transducer: Transducer,
     state: GreedyState,
@@ -54,14 +56,19 @@ pub struct StreamSession {
     enc_base_frame: usize,
     /// 本句起始 token 下标
     utt_start: usize,
+    /// 本句起始以来的非空白字符数（与 current_text() 计数一致，避免每片重建整句）
+    utt_chars: usize,
 }
 
 impl StreamSession {
     pub fn new(encoder: StreamingEncoder, transducer: Transducer) -> Result<Self> {
         let mut transducer = transducer;
         let state = GreedyState::new(&mut transducer)?;
+        let fbank = KaldiFbank::new(FbankConfig::default());
+        let fb_scratch = fbank.make_scratch();
         Ok(Self {
-            fbank: KaldiFbank::new(FbankConfig::default()),
+            fbank,
+            fb_scratch,
             encoder,
             transducer,
             state,
@@ -76,6 +83,7 @@ impl StreamSession {
             decoded: 0,
             enc_base_frame: 0,
             utt_start: 0,
+            utt_chars: 0,
         })
     }
 
@@ -86,10 +94,15 @@ impl StreamSession {
 
     /// 喂一段 16k 单声道 float32 PCM，返回当前整句累积文本。
     pub fn feed(&mut self, pcm: &[f32]) -> Result<String> {
+        self.feed_inner(pcm)?;
+        Ok(self.current_text())
+    }
+
+    /// 推进状态但不构造文本；track 自己用 `utt_chars` 判断切句，只需在真正落段时取文本。
+    fn feed_inner(&mut self, pcm: &[f32]) -> Result<()> {
         self.samples.extend_from_slice(pcm);
         self.samples_total += pcm.len();
-        self.advance()?;
-        Ok(self.current_text())
+        self.advance()
     }
 
     /// 收尾：补足静音把最后不足一窗的部分跑完。
@@ -110,6 +123,7 @@ impl StreamSession {
     pub fn mark_utterance(&mut self) {
         self.utt_start = self.state.tokens.len();
         self.state.blank_run = 0;
+        self.utt_chars = 0;
     }
 
     pub fn reset(&mut self) -> Result<()> {
@@ -124,6 +138,7 @@ impl StreamSession {
         self.decoded = 0;
         self.enc_base_frame = 0;
         self.utt_start = 0;
+        self.utt_chars = 0;
         self.encoder.reset();
         self.state.reset(&mut self.transducer)?;
         Ok(())
@@ -187,8 +202,8 @@ impl StreamSession {
                 tail_buf.resize(end - pos, 0.0);
                 &tail_buf
             };
-            // feed 已经返回当前整句文本，别再算一遍 current_text。
-            let text = self.feed(slice)?;
+            // track 不需要中间文本；只推进状态，真正落段时再取整句文本。
+            self.feed_inner(slice)?;
             pos = end;
 
             // 端点切句发生在 feed/advance 内部：utt_start 前进说明上一句已结束。
@@ -199,17 +214,20 @@ impl StreamSession {
                 seg_start_token = self.utt_start;
             }
 
-            let chars = text.chars().filter(|c| !c.is_whitespace()).count();
+            let chars = self.utt_chars;
             let at_end = pos >= total;
-            if !text.is_empty() && (chars >= max_chars || at_end) {
-                let toks = &self.state.tokens[seg_start_token..];
-                if let (Some(first), Some(last)) = (toks.first(), toks.last()) {
-                    let t0 = first.frame as f32 * 0.04;
-                    let t1 = (last.frame as f32 + 1.0) * 0.04;
-                    out.push((t0, t1.max(t0 + 0.2), text));
+            if chars >= max_chars || at_end {
+                let text = self.current_text();
+                if !text.is_empty() {
+                    let toks = &self.state.tokens[seg_start_token..];
+                    if let (Some(first), Some(last)) = (toks.first(), toks.last()) {
+                        let t0 = first.frame as f32 * 0.04;
+                        let t1 = (last.frame as f32 + 1.0) * 0.04;
+                        out.push((t0, t1.max(t0 + 0.2), text));
+                    }
+                    self.mark_utterance();
+                    seg_start_token = self.state.tokens.len();
                 }
-                self.mark_utterance();
-                seg_start_token = self.state.tokens.len();
             }
             if pos - last_cb >= 32000 {
                 last_cb = pos;
@@ -231,8 +249,7 @@ impl StreamSession {
         let (Some(first), Some(last)) = (toks.first(), toks.last()) else {
             return;
         };
-        let ids: Vec<i32> = toks.iter().map(|t| t.id).collect();
-        let text = self.transducer.tokens_ref().ids_to_text(&ids);
+        let text = self.transducer.tokens_ref().decoded_to_text(toks);
         if text.is_empty() {
             return;
         }
@@ -247,11 +264,9 @@ impl StreamSession {
     }
 
     pub fn current_text(&self) -> String {
-        let ids: Vec<i32> = self.state.tokens[self.utt_start..]
-            .iter()
-            .map(|t| t.id)
-            .collect();
-        self.transducer.tokens_ref().ids_to_text(&ids)
+        self.transducer
+            .tokens_ref()
+            .decoded_to_text(&self.state.tokens[self.utt_start..])
     }
 
     pub fn all_tokens(&self) -> &[DecodedToken] {
@@ -262,15 +277,16 @@ impl StreamSession {
         // 1) 计算所有窗口完整的 fbank 帧
         let max_frame = self.fbank.num_frames(self.samples_total);
         if max_frame > self.fbank_frames {
-            let (first_ok, count, feat) = self.fbank.compute_range(
+            let (first_ok, count) = self.fbank.compute_range_into(
                 &self.samples,
                 self.sample_base as isize,
                 self.fbank_frames,
                 max_frame,
+                &mut self.fb_scratch,
+                &mut self.feat,
             );
             if count > 0 {
                 debug_assert_eq!(first_ok, self.fbank_frames);
-                self.feat.extend_from_slice(&feat);
                 self.fbank_frames += count;
             }
         }
@@ -298,16 +314,24 @@ impl StreamSession {
             let from = self.decoded;
             let enc = std::mem::take(&mut self.enc_all);
             let base = self.enc_base_frame;
+            let tokens_before = self.state.tokens.len();
             self.state
                 .advance(&mut self.transducer, &enc, dim, from, total_enc, base)?;
             self.enc_all = enc;
             self.decoded = total_enc;
+            let new_tokens = &self.state.tokens[tokens_before..];
+            if !new_tokens.is_empty() {
+                let tokens = self.transducer.tokens_ref();
+                let add: usize = new_tokens.iter().map(|t| tokens.char_count(t.id)).sum();
+                self.utt_chars += add;
+            }
         }
 
         // 4) 端点：连续 blank 够多就封句
         if self.state.blank_run >= ENDPOINT_BLANK_FRAMES {
             self.utt_start = self.state.tokens.len();
             self.state.blank_run = 0;
+            self.utt_chars = 0;
         }
 
         // 4.5) 回收样本：下一帧窗口最早需要 fbank_frames*160-200，之前的都可以丢。

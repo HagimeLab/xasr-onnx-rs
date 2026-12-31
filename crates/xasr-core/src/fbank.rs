@@ -50,6 +50,16 @@ pub struct KaldiFbank {
     r2c: Arc<dyn RealToComplex<f64>>,
 }
 
+/// 流式 fbank 可复用的临时缓冲，避免每 130ms 推进都重新分配
+/// time / FFT 输入输出 / power / 单帧输出。
+pub(crate) struct FbankScratch {
+    time: Vec<f64>,
+    spec_in: Vec<f64>,
+    spec_out: Vec<Complex<f64>>,
+    power: Vec<f64>,
+    frame_out: Vec<f32>,
+}
+
 fn hz2mel(f: f64) -> f64 {
     1127.0 * (f.max(1e-6) / 700.0 + 1.0).ln()
 }
@@ -203,6 +213,16 @@ impl KaldiFbank {
         }
     }
 
+    pub(crate) fn make_scratch(&self) -> FbankScratch {
+        FbankScratch {
+            time: vec![0.0f64; self.frame_length],
+            spec_in: self.r2c.make_input_vec(),
+            spec_out: self.r2c.make_output_vec(),
+            power: vec![0.0f64; self.padded / 2 + 1],
+            frame_out: vec![0.0f32; self.config.num_bins],
+        }
+    }
+
     /// 流式用：在 `samples`（对应绝对样本起点 `base`）上计算绝对帧号
     /// `[from_frame, to_frame)` 的特征，返回 (首个完整帧号, 帧数, 特征)。
     ///
@@ -217,18 +237,30 @@ impl KaldiFbank {
         from_frame: usize,
         to_frame: usize,
     ) -> (usize, usize, Vec<f32>) {
-        let num_bins = self.config.num_bins;
-        let num_fft_bins = self.padded / 2 + 1;
+        let mut scratch = self.make_scratch();
+        let mut out = Vec::new();
+        let (first_done, count) =
+            self.compute_range_into(samples, base, from_frame, to_frame, &mut scratch, &mut out);
+        (first_done, count, out)
+    }
+
+    /// 复用 `scratch` 并把特征直接追加到 `out`，供流式会话避免逐块分配与二次拷贝。
+    pub(crate) fn compute_range_into(
+        &self,
+        samples: &[f32],
+        base: isize,
+        from_frame: usize,
+        to_frame: usize,
+        scratch: &mut FbankScratch,
+        out: &mut Vec<f32>,
+    ) -> (usize, usize) {
         let offset = self.frame_offset();
         let len = samples.len() as isize;
-        let mut out = Vec::new();
         let mut first_done = from_frame;
         let mut count = 0usize;
-        let mut time = vec![0.0f64; self.frame_length];
-        let mut spec_in = self.r2c.make_input_vec();
-        let mut spec_out = self.r2c.make_output_vec();
-        let mut power = vec![0.0f64; num_fft_bins];
-        let mut frame_out = vec![0.0f32; num_bins];
+        debug_assert_eq!(scratch.time.len(), self.frame_length);
+        debug_assert_eq!(scratch.power.len(), self.padded / 2 + 1);
+        debug_assert_eq!(scratch.frame_out.len(), self.config.num_bins);
 
         for frame in from_frame..to_frame {
             let w0 = frame as isize * self.frame_shift as isize + offset;
@@ -249,19 +281,19 @@ impl KaldiFbank {
                 } else {
                     (a - base) as usize
                 };
-                time[k] = samples[idx] as f64;
+                scratch.time[k] = samples[idx] as f64;
             }
             self.frame_logmel(
-                &mut time,
-                &mut spec_in,
-                &mut spec_out,
-                &mut power,
-                &mut frame_out,
+                &mut scratch.time,
+                &mut scratch.spec_in,
+                &mut scratch.spec_out,
+                &mut scratch.power,
+                &mut scratch.frame_out,
             );
-            out.extend_from_slice(&frame_out);
+            out.extend_from_slice(&scratch.frame_out);
             count += 1;
         }
-        (first_done, count, out)
+        (first_done, count)
     }
 
     /// 返回 (帧数, 帧数 × num_bins 的 f32 特征)。
