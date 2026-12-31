@@ -158,17 +158,13 @@ impl StreamSession {
         吃到「下一个 chunk」的右上下文，只补到 chunk 边界不够——3840ms chunk 实测
         边界后仍丢 3.3s（60.92s 音频只剩到 57.6s）。这里统一补「边界 + 1 个 chunk」，
         CLI 的 --tail-pad 只是在此之上额外加余量。 */
-        let chunk_samples = self.encoder.chunk_frames() * 640; // 1 帧 40ms = 640 样本
-                                                               // 进度回调按用户给的原始长度报，补出来的静音不算进度
+        // decode_chunk_len 的单位是 10ms fbank 帧（1 帧 = 160 样本，384 帧 = 3.84s），
+        // 不是 encoder 40ms 输出帧，不能乘 640（否则每轨多补 3 个 chunk 静音）。
         let total_samples = pcm.len();
         // 尾部静音用「虚拟尾部」：只在最后一片跨入静音区时拼这一片（≤1 个 chunk），
         // 不再把整段 PCM concat 复制一遍——1 小时音频那样会白占 230 MB，且长音频
         // 场景下 RSS 会随时长线性上涨（实测 0.12 MB/s，其中一半是这份副本）。
-        let pad = if chunk_samples > 0 {
-            tail_pad_samples(pcm.len(), chunk_samples)
-        } else {
-            0
-        };
+        let pad = tail_pad_for_frames(pcm.len(), self.encoder.chunk_frames());
         let pcm_len = pcm.len();
         let total = pcm_len + pad;
 
@@ -361,9 +357,15 @@ pub fn tail_pad_samples(len: usize, chunk: usize) -> usize {
     to_boundary + chunk
 }
 
+/// `chunk_frames` 是模型 metadata 的 `decode_chunk_len`（10ms fbank 帧数，1 帧 = 160 样本），
+/// 换算成样本后按 [`tail_pad_samples`] 补尾。单独抽出来便于单测锁住单位换算。
+fn tail_pad_for_frames(len: usize, chunk_frames: usize) -> usize {
+    tail_pad_samples(len, chunk_frames.saturating_mul(160))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::tail_pad_samples;
+    use super::{tail_pad_for_frames, tail_pad_samples};
 
     #[test]
     fn tail_pad_always_keeps_one_chunk_context() {
@@ -375,5 +377,17 @@ mod tests {
         assert_eq!(tail_pad_samples(0, 61440), 0);
         // chunk 未知（metadata 缺失）不补
         assert_eq!(tail_pad_samples(12345, 0), 0);
+    }
+
+    #[test]
+    fn track_tail_pad_uses_fbank_frame_scale() {
+        // 3840ms 模型 decode_chunk_len=384：384×160 = 61,440 样本（3.84s），
+        // 不是 384×640 = 245,760（那是 encoder 40ms 帧的样本数）。
+        // 60.92s 音频：到边界 8,320 + 一个 chunk 61,440 = 69,760。
+        assert_eq!(tail_pad_for_frames(974_720, 384), 69_760);
+        // 5s 音频：到边界 42,880 + 61,440 = 104,320。
+        assert_eq!(tail_pad_for_frames(80_000, 384), 104_320);
+        assert_eq!(tail_pad_for_frames(0, 384), 0);
+        assert_eq!(tail_pad_for_frames(80_000, 0), 0);
     }
 }
